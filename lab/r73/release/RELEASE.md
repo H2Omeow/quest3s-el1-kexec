@@ -50,15 +50,25 @@ SID、模块加载顺序都是对着这一版固件调的——**机型或系统
    `initrd.cpio.gz.r73k4`（自己编的 Image 和模块天然匹配）。
 
    **办法二（用附件，省去编译）**：下载 release 附件 `r73k4-modules.tar.gz`（就是 r73k4 启动时
-   用的那套重建模块，含 `lib/modules` 全树和随附的 `r73k4-modules.manifest.txt`），把它覆盖进
-   一个**和你原厂版本一致的**基底 initrd 的 `lib/modules`，再重打包：
+   用的那套重建模块，含 `lib/modules` 全树和随附的 `r73k4-modules.manifest.txt`），覆盖进你的基底
+   initrd 的 `lib/modules`，再重打包。
+
+   > **基底必须是你已经做好的 R73 式 initrd**（即你按路线 A 为同一原厂版本做出来的那个，已含观察者
+   > `/init`、两道保险，以及 `r73_btf` / `r73_nosuspend` / `r73_xnscan` 这几个 helper 模块）。
+   > `replace_initrd_entry.py` **只替换已有条目、不新增**，所以裸原厂 initrd（没有 r73_* 模块）会失败。
+   > 换句话说：办法二是把一个**能用的 r73z 版**换成 r73k4，不是从零做 initrd。
 
    ```bash
    mkdir mods && tar xzf r73k4-modules.tar.gz -C mods      # 展开出 mods/lib/modules/*
    args=$(cd mods && for p in $(cat /path/to/r73k4-modules.manifest.txt); do printf '%s=%s ' "$p" "$PWD/$p"; done)
-   python3 initrd-tools/replace_initrd_entry.py initrd.cpio.gz.<你的基底标签> initrd.cpio.gz.r73k4 $args
+   python3 initrd-tools/replace_initrd_entry.py \
+       initrd.cpio.gz.<你的R73基底标签> initrd.cpio.gz.r73k4 \
+       $args lib/modules/r73_compat_config.ko=      # 末尾这项删掉 r73k4 不用的 compat 模块
    ```
    做好的 `initrd.cpio.gz.r73k4` 放进 `r73-work/`，`r73k4.Image` 放进 `r73-work/kimg/`。
+
+   > 已验证：拿本项目的 r73z83 基底跑上面这条命令，产出的 `initrd.cpio.gz.r73k4` 与 r73k4 实际
+   > 启动用的那个 **逐字节一致**（sha256 相同）。你的基底不同，产物会不同，但模块集会是这套重建模块。
 
 > 提示：`r73k4` 按记录只成功启动过一次、还在等多次验证。先在路线 A 上把流程跑通，再试它。
 
