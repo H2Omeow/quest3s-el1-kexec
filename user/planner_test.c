@@ -135,6 +135,23 @@ static void add_dynamic_node(const char *path, const char *name, uint64_t size)
 	write_all(path, expanded, fdt_totalsize(expanded));
 }
 
+static void add_test_prop(const char *path, const char *node_path, const char *name)
+{
+	unsigned char expanded[8192];
+	void *source;
+	size_t length;
+	int node;
+
+	expect(!read_file(path, MAX_DTB_SIZE, &source, &length), "read FDT fixture");
+	expect(!fdt_open_into(source, expanded, sizeof(expanded)), "expand FDT fixture");
+	free(source);
+	node = fdt_path_offset(expanded, node_path);
+	expect(node >= 0, "fixture has test property parent");
+	expect(!fdt_setprop_string(expanded, node, name, "x"), "add test property");
+	expect(!fdt_pack(expanded), "pack test property fixture");
+	write_all(path, expanded, fdt_totalsize(expanded));
+}
+
 static void write_text(const char *path, const char *text)
 {
 	write_all(path, text, strlen(text));
@@ -445,6 +462,34 @@ int main(void)
 		free_plan(&plan);
 		opt.disable[0] = "/no-such-node";
 		expect(build_plan(&opt, &plan) == -ENOENT, "unknown --disable path refused");
+		/* --delprop: remove one property from one node. */
+		opt.nr_disable = 0;
+		add_test_prop(dtb_path, "/chosen", "quest,test-prop");
+		expect(build_plan(&opt, &plan) == 0, "fixture with test property accepted");
+		dtb = plan.segments[1].data;
+		node = fdt_path_offset(dtb, "/chosen");
+		expect(node >= 0 && fdt_getprop(dtb, node, "quest,test-prop", NULL),
+		       "test property survives without --delprop");
+		free_plan(&plan);
+		opt.delprop[0] = "/chosen:quest,test-prop";
+		opt.nr_delprop = 1;
+		expect(build_plan(&opt, &plan) == 0, "--delprop accepted");
+		dtb = plan.segments[1].data;
+		node = fdt_path_offset(dtb, "/chosen");
+		expect(node >= 0 && !fdt_getprop(dtb, node, "quest,test-prop", NULL),
+		       "--delprop removes the property");
+		free_plan(&plan);
+		opt.delprop[0] = "/chosen:no-such-prop";
+		expect(build_plan(&opt, &plan) == -ENOENT, "unknown --delprop property refused");
+		opt.delprop[0] = "/no-such-node:quest,test-prop";
+		expect(build_plan(&opt, &plan) == -ENOENT, "unknown --delprop node refused");
+		opt.delprop[0] = "/chosen";
+		expect(build_plan(&opt, &plan) == -EINVAL, "--delprop without property refused");
+		opt.delprop[0] = "/chosen:";
+		expect(build_plan(&opt, &plan) == -EINVAL, "--delprop with empty property refused");
+		opt.delprop[0] = "chosen:quest,test-prop";
+		expect(build_plan(&opt, &plan) == -EINVAL, "--delprop with relative path refused");
+		opt.nr_delprop = 0;
 	}
 	{
 		/* dump-dt: sysfs-style tree -> identical DTB + memreserve copy. */

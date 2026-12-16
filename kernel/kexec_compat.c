@@ -15,9 +15,14 @@
 #include <linux/kobject.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/ktime.h>
 #include <linux/moduleparam.h>
 #include <linux/notifier.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/reboot.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -94,6 +99,101 @@ void __nocfi quest_kmsg_snapshot(const char *tag)
 	 */
 	if (kmsg_dump_ptr)
 		kmsg_dump_ptr(KMSG_DUMP_OOPS);
+}
+
+/*
+ * SDAM breadcrumb. The PMIC SDAM is always-on RAM behind the SPMI arbiter, so
+ * unlike the DDR ramoops zones it survives a cold (PSCI SYSTEM_RESET) restart.
+ * That makes it the only channel that can prove the final machine_kexec() jump
+ * from the stock side, and later let a target init publish stage codes that
+ * outlive a cold reset. Writes go through the parent regmap exactly like
+ * drivers/nvmem/qcom-spmi-sdam.c does, so nothing on the target side is needed
+ * to read them back. The offset has to sit in the SDAM memory window: the
+ * driver refuses anything below 0x40, and 0x40/0x41/0x44 are read-only.
+ */
+#define QUEST_SDAM_MAGIC	0x314b3351 /* "Q3K1" little endian */
+#define QUEST_SDAM_LEN		8
+#define QUEST_SDAM_MIN_OFF	0x45
+
+static char *sdam_node = "";
+module_param(sdam_node, charp, 0600);
+MODULE_PARM_DESC(sdam_node,
+	"DT path of a qcom,spmi-sdam node that carries the handoff breadcrumb");
+
+static uint sdam_offset;
+module_param(sdam_offset, uint, 0600);
+MODULE_PARM_DESC(sdam_offset,
+	"SDAM offset of the breadcrumb; must be >= 0x45 (first bytes are registers)");
+
+static int __nocfi quest_sdam_raw(unsigned int offset, void *buf, size_t len,
+				  bool write)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	struct regmap *regmap;
+	u32 base = 0;
+	int rc;
+
+	np = of_find_node_by_path(sdam_node);
+	if (!np)
+		return -ENOENT;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return -ENODEV;
+	regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	if (!regmap) {
+		rc = -ENXIO;
+		goto out;
+	}
+	rc = of_property_read_u32(pdev->dev.of_node, "reg", &base);
+	if (rc)
+		goto out;
+	if (write)
+		rc = regmap_bulk_write(regmap, base + offset, buf, len);
+	else
+		rc = regmap_bulk_read(regmap, base + offset, buf, len);
+out:
+	put_device(&pdev->dev);
+	return rc;
+}
+
+/*
+ * Records magic, stage and the low 16 bits of boottime so that a stale value
+ * cannot be mistaken for this run. Reads the record back to report whether the
+ * write actually landed; the stock side logs both lines before the jump.
+ */
+void __nocfi quest_sdam_stage(unsigned int stage)
+{
+	u8 rec[QUEST_SDAM_LEN];
+	u8 back[QUEST_SDAM_LEN];
+	u32 magic = QUEST_SDAM_MAGIC;
+	u16 secs;
+	int rc;
+
+	if (!sdam_node || !*sdam_node)
+		return;
+	if (sdam_offset < QUEST_SDAM_MIN_OFF) {
+		pr_err("sdam: offset %#x is below the memory window\n", sdam_offset);
+		return;
+	}
+
+	secs = (u16)(ktime_get_boottime_ns() / NSEC_PER_SEC);
+	memcpy(rec, &magic, sizeof(magic));
+	rec[4] = stage & 0xff;
+	rec[5] = 0;
+	memcpy(&rec[6], &secs, sizeof(secs));
+
+	rc = quest_sdam_raw(sdam_offset, rec, sizeof(rec), true);
+	if (rc) {
+		pr_err("sdam: stage %u write at %s+%#x failed rc=%d\n",
+		       stage, sdam_node, sdam_offset, rc);
+		return;
+	}
+	rc = quest_sdam_raw(sdam_offset, back, sizeof(back), false);
+	pr_info("sdam: stage %u at %s+%#x secs=%u readback=%d\n",
+		stage, sdam_node, sdam_offset, secs,
+		rc ? rc : (memcmp(rec, back, sizeof(rec)) == 0));
 }
 
 /*
@@ -187,6 +287,21 @@ void __nocfi quest_device_shutdown_traced(void)
 		 */
 		if (quest_trace_is_storage_off())
 			quest_kmsg_snapshot("device-shutdown");
+		/*
+		 * The target kernel adopts a *live* UFS controller. If the
+		 * source kernel has it runtime-suspended at this point the
+		 * adopted controller is dead on arrival and the target's very
+		 * first register read hangs on the interconnect. Resume it here
+		 * and keep it awake: the elevated usage_count below prevents any
+		 * further runtime suspend.
+		 */
+		if (skip_storage_shutdown && dev->driver && dev->driver->name &&
+		    !strncmp(dev->driver->name, "ufshcd", 6)) {
+			int pm_ret = pm_runtime_get_sync(dev);
+			quest_trace("devshut: #%u storage resume ret=%d status=%d",
+				    index, pm_ret, dev->power.runtime_status);
+		}
+
 
 		if (parent)
 			device_lock(parent);
@@ -211,6 +326,11 @@ void __nocfi quest_device_shutdown_traced(void)
 		}
 		if (is_storage && skip_storage_shutdown) {
 			quest_trace("devshut: #%u storage shutdown skipped", index);
+		} else if (skip_storage_shutdown && dev->class && dev->class->name &&
+			   !strcmp(dev->class->name, "regulator")) {
+			/* Keep the rails the UFS controller depends on powered. */
+			quest_trace("devshut: #%u regulator shutdown skipped (%s)",
+				    index, dev_name(dev));
 		} else if (dev->class && dev->class->shutdown_pre) {
 			quest_trace("devshut: #%u shutdown_pre class=%s", index,
 				    dev->class->name);
@@ -384,6 +504,7 @@ int kexec_compat_load(void)
 		kexec_compat_unload();
 		return -ENOENT;
 	}
+	quest_sdam_stage(QUEST_SDAM_STAGE_LOADED);
 	return 0;
 }
 

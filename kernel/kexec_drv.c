@@ -383,6 +383,7 @@ static int quest_execute(void)
 	pr_info("quest exec: machine kexec begin\n");
 	quest_trace("exec: machine kexec begin");
 	quest_kmsg_snapshot("pre-kexec-jump");
+	quest_sdam_stage(QUEST_SDAM_STAGE_KEXEC);
 	machine_kexec(kexec_image);
 	quest_trace("exec: machine kexec returned!");
 	panic("quest_el1: machine_kexec unexpectedly returned");

@@ -15,6 +15,9 @@ int quest_freeze_processes(void);
 void quest_thaw_processes(void);
 void quest_block_probing(void);
 void quest_unblock_probing(void);
+void quest_sdam_stage(unsigned int stage);
+#define QUEST_SDAM_STAGE_LOADED	0x10
+#define QUEST_SDAM_STAGE_KEXEC	0x21
 
 int quest_arch_init(void);
 void quest_arch_exit(void);

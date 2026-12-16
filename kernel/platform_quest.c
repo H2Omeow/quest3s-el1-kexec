@@ -312,7 +312,7 @@ out:
 	return ret;
 }
 
-static void quest_gh_watchdog_shutdown(struct platform_device *pdev)
+static void __nocfi quest_gh_watchdog_shutdown(struct platform_device *pdev)
 {
 	int ret;
 
@@ -323,6 +323,14 @@ static void quest_gh_watchdog_shutdown(struct platform_device *pdev)
 		WRITE_ONCE(shutdown_error, -ENODEV);
 		return;
 	}
+	/* Match the secure step in the stock common watchdog disable path. */
+	quest_trace("shutdown: gh secure watchdog deactivate begin");
+	ret = secure_watchdog_disable();
+	quest_trace("shutdown: gh secure watchdog deactivate rc=%d", ret);
+	/* Stock logs this error and still disables the device watchdog. */
+	if (ret)
+		pr_warn("Secure watchdog deactivation returned %d; secure state unconfirmed\n", ret);
+	/* Independently require the Gunyah disable and status checks below. */
 	ret = quest_gh_wdt_disable(&pdev->dev, gh_watchdog_data);
 	if (ret) {
 		pr_emerg("Gunyah watchdog disable did not complete: %d; no handoff\n", ret);
@@ -344,6 +352,12 @@ static int quest_check_gh_watchdog(void)
 	device_lock(dev);
 	ret = dev->driver == &gh_binding.driver->driver ?
 		quest_gh_wdt_check(dev, &gh_watchdog_data) : -EOPNOTSUPP;
+	if (!ret) {
+		secure_watchdog_disable =
+			(void *)quest_lookup_name("qcom_scm_sec_wdog_deactivate");
+		if (!secure_watchdog_disable || !scm_binding.dev)
+			ret = -EOPNOTSUPP;
+	}
 	device_unlock(dev);
 	return ret;
 }

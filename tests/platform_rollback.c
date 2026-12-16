@@ -119,6 +119,8 @@ static struct task_struct wdt_task;
 static uint32_t wdt_registers[8];
 static int secure_disable_result, app_disable_result, suspend_result;
 static int hardware_calls, callback_calls;
+static int secure_disable_calls, watchdog_call_sequence;
+static int secure_disable_order, gh_disable_order;
 static bool tee_bound, stuck_enable;
 static struct module *denied_module;
 static struct device *collision_device;
@@ -172,6 +174,7 @@ static struct platform_driver *to_platform_driver(struct device_driver *driver)
 #define pr_emerg(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define resource_size(resource) ((resource)->size)
+static void quest_trace(const char *format, ...) { (void)format; }
 
 static void platform_drv_shutdown(struct device *device) { (void)device; }
 static int qcom_scm_probe(struct platform_device *pdev) { (void)pdev; return 0; }
@@ -199,6 +202,8 @@ static int qcom_wdt_pet_suspend(struct device *device)
 static int qcom_scm_sec_wdog_deactivate(void)
 {
 	hardware_calls++;
+	secure_disable_calls++;
+	secure_disable_order = ++watchdog_call_sequence;
 	return secure_disable_result;
 }
 static int qcom_wdt_pet_resume(struct device *device)
@@ -219,6 +224,7 @@ static int quest_gh_wdt_disable(struct device *dev, struct msm_watchdog_data *wd
 {
 	assert(dev == &gh_pdev.dev && wd == &gh_state);
 	gh_disable_calls++;
+	gh_disable_order = ++watchdog_call_sequence;
 	if (!gh_disable_result)
 		gh_status_enabled = 0;
 	return gh_disable_result;
@@ -387,6 +393,8 @@ static void reset(void)
 	shutdown_error = 0;
 	secure_disable_result = app_disable_result = suspend_result = 0;
 	hardware_calls = callback_calls = 0;
+	secure_disable_calls = watchdog_call_sequence = 0;
+	secure_disable_order = gh_disable_order = 0;
 	tee_bound = stuck_enable = false;
 	denied_module = NULL;
 	collision_device = NULL;
@@ -411,7 +419,7 @@ static void clean(void (*scm)(struct platform_device *),
 	assert(!watchdog_data && !watchdog_ops && !watchdog_suspend && !secure_watchdog_disable);
 	assert(!quest_platform_lock.locked && !module_mutex.locked);
 	assert(!scm_pdev.dev.locked && !wdt_pdev.dev.locked);
-	assert(!hardware_calls && !callback_calls);
+	assert(!hardware_calls && !callback_calls && !secure_disable_calls);
 	assert(!gh_binding.dev && !gh_module.references && !gh_pdev.dev.refs);
 	assert(!gh_watchdog_data && gh_driver.shutdown == NULL && !gh_pdev.dev.locked);
 	assert(!gh_disable_calls && !gh_resume_calls && !resume_calls);
@@ -585,8 +593,11 @@ int main(void)
 	reset(); gh_present = true; denied_module = &gh_module;
 	assert(quest_platform_prepare() == -EBUSY);
 	clean(qcom_scm_shutdown, NULL);
+	/* A present gh-wdt driver with no bound device is treated as absent,
+	 * exactly like the msm_watchdog case above. */
 	reset(); gh_present = true; gh_pdev.dev.driver = NULL;
-	assert(quest_platform_prepare() == -ENODEV);
+	assert(quest_platform_prepare() == 0);
+	quest_platform_cancel();
 	clean(qcom_scm_shutdown, NULL);
 
 	/* An unhandled watchdog DT node fails closed before any install. */
@@ -626,6 +637,145 @@ int main(void)
 		clean(qcom_scm_shutdown, NULL);
 	}
 
-	puts("platform_rollback: 38 production-path scenarios passed");
+	/* GH-only stock topology: no bound MMIO watchdog can resolve the helper. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	assert(prepared && self_pinned && scm_binding.installed && gh_binding.installed);
+	assert(!wdt_binding.dev && !wdt_binding.installed && !watchdog_data);
+	assert(secure_watchdog_disable == qcom_scm_sec_wdog_deactivate);
+	assert(loader_module.references == 1 && scm_module.references == 1);
+	assert(gh_module.references == 1 && !wdt_module.references);
+	assert(!hardware_calls && !secure_disable_calls && !gh_disable_calls);
+	quest_scm_warm_shutdown(&scm_pdev);
+	assert(!quest_platform_shutdown_ok());
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(quest_platform_shutdown_ok() && gh_binding.shutdown_seen);
+	assert(secure_disable_calls == 1 && gh_disable_calls == 1);
+	assert(secure_disable_order == 1 && gh_disable_order == 2);
+	assert(hardware_calls == 1 && !callback_calls && !gh_status_enabled);
+
+	/* Both prerequisites fail preparation with complete, effect-free rollback. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	missing_symbol = "qcom_scm_sec_wdog_deactivate";
+	assert(quest_platform_prepare() == -EOPNOTSUPP);
+	clean(qcom_scm_shutdown, NULL);
+	assert(gh_status_enabled && !watchdog_call_sequence);
+
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	scm_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == -EOPNOTSUPP);
+	clean(qcom_scm_shutdown, NULL);
+	assert(gh_status_enabled && !watchdog_call_sequence);
+
+	/* Stock tolerates secure-helper errors; verified GH disable is still required. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	secure_disable_result = -EIO;
+	quest_scm_warm_shutdown(&scm_pdev);
+	assert(!quest_platform_shutdown_ok());
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(quest_platform_shutdown_ok() && !shutdown_error);
+	assert(secure_disable_calls == 1 && gh_disable_calls == 1);
+	assert(secure_disable_order == 1 && gh_disable_order == 2);
+	assert(hardware_calls == 1 && !callback_calls);
+	assert(gh_binding.shutdown_seen && !gh_status_enabled);
+
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	secure_disable_result = 1;
+	quest_scm_warm_shutdown(&scm_pdev);
+	assert(!quest_platform_shutdown_ok());
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(quest_platform_shutdown_ok() && !shutdown_error);
+	assert(secure_disable_calls == 1 && gh_disable_calls == 1);
+	assert(secure_disable_order == 1 && gh_disable_order == 2);
+	assert(hardware_calls == 1 && !callback_calls);
+	assert(gh_binding.shutdown_seen && !gh_status_enabled);
+
+	/* R62 observed -EINVAL: continue to GH, then accept only its verified success. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	secure_disable_result = -EINVAL;
+	quest_scm_warm_shutdown(&scm_pdev);
+	assert(!quest_platform_shutdown_ok());
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(quest_platform_shutdown_ok() && !shutdown_error);
+	assert(secure_disable_calls == 1 && gh_disable_calls == 1);
+	assert(secure_disable_order == 1 && gh_disable_order == 2);
+	assert(hardware_calls == 1 && !callback_calls);
+	assert(gh_binding.shutdown_seen && !gh_status_enabled);
+
+	/* A later GH disable/status failure still blocks handoff after secure -EINVAL. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	secure_disable_result = -EINVAL;
+	gh_disable_result = -EIO;
+	quest_scm_warm_shutdown(&scm_pdev);
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(!quest_platform_shutdown_ok() && shutdown_error == -EIO);
+	assert(secure_disable_calls == 1 && gh_disable_calls == 1);
+	assert(secure_disable_order == 1 && gh_disable_order == 2);
+	assert(hardware_calls == 1 && !callback_calls);
+	assert(!gh_binding.shutdown_seen && gh_status_enabled);
+
+	/* Validate every callback identity component before either effect. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	quest_scm_warm_shutdown(&scm_pdev);
+	quest_gh_watchdog_shutdown(&wdt_pdev);
+	assert(!quest_platform_shutdown_ok() && shutdown_error == -ENODEV);
+	assert(!secure_disable_calls && !gh_disable_calls && !watchdog_call_sequence);
+	assert(!hardware_calls && !callback_calls);
+	assert(!gh_binding.shutdown_seen && gh_status_enabled);
+
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	gh_pdev.dev.driver = &wdt_driver.driver;
+	quest_scm_warm_shutdown(&scm_pdev);
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(!quest_platform_shutdown_ok() && shutdown_error == -ENODEV);
+	assert(!secure_disable_calls && !gh_disable_calls && !watchdog_call_sequence);
+	assert(!hardware_calls && !callback_calls);
+	assert(!gh_binding.shutdown_seen && gh_status_enabled);
+
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	gh_pdev.dev.drvdata = &wdt_state;
+	quest_scm_warm_shutdown(&scm_pdev);
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(!quest_platform_shutdown_ok() && shutdown_error == -ENODEV);
+	assert(!secure_disable_calls && !gh_disable_calls && !watchdog_call_sequence);
+	assert(!hardware_calls && !callback_calls);
+	assert(!gh_binding.shutdown_seen && gh_status_enabled);
+
+	/* Secure success alone cannot accept a failed GH disable. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	assert(quest_platform_prepare() == 0);
+	gh_disable_result = -EIO;
+	quest_scm_warm_shutdown(&scm_pdev);
+	quest_gh_watchdog_shutdown(&gh_pdev);
+	assert(!quest_platform_shutdown_ok() && shutdown_error == -EIO);
+	assert(secure_disable_calls == 1 && gh_disable_calls == 1);
+	assert(secure_disable_order == 1 && gh_disable_order == 2);
+	assert(hardware_calls == 1 && !callback_calls);
+	assert(!gh_binding.shutdown_seen && gh_status_enabled);
+
+	/* GH-only rehearsal remains reversible and never invokes secure SCM. */
+	reset(); gh_present = true; wdt_pdev.dev.driver = NULL;
+	transition_mutex.locked = false;
+	secure_disable_result = -EIO;
+	{
+		unsigned int stopped = 0;
+
+		assert(quest_platform_rehearse_watchdog(&stopped) == 0);
+		assert(stopped == 1);
+		assert(!secure_disable_calls && !secure_disable_order && gh_disable_order == 1);
+		assert(!hardware_calls && !callback_calls && !resume_calls);
+		assert(gh_disable_calls == 1 && gh_resume_calls == 1 && gh_status_enabled);
+		gh_disable_calls = gh_resume_calls = 0;
+		clean(qcom_scm_shutdown, NULL);
+	}
+
+	puts("platform_rollback: 50 production-path scenarios passed");
 	return 0;
 }

@@ -41,6 +41,10 @@ def main() -> None:
                 "kexec_compat_unload",
             ],
         ),
+        "sdam_record": (
+            "kernel/kexec_compat.c",
+            ["quest_sdam_raw", "quest_sdam_stage"],
+        ),
         "platform_rollback": (
             "kernel/platform_quest.c",
             [

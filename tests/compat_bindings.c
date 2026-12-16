@@ -15,7 +15,28 @@
 #define READ_ONCE(value) (value)
 #define clamp_val(value, low, high) ((value) < (low) ? (low) : (value) > (high) ? (high) : (value))
 
+#define pr_info(...) ((void)0)
+
 struct mutex { bool locked; };
+struct kset;
+static void (*device_shutdown_ptr)(void);
+#define SYS_RESTART 1
+#define SYSTEM_RESTART 1
+#define ERESTART 85
+struct blocking_notifier_head { int unused; };
+static int system_state;
+static int (*umh_disable_ptr)(int depth);
+static struct blocking_notifier_head *reboot_head;
+static int blocking_notifier_call_chain(struct blocking_notifier_head *head,
+					unsigned long val, void *data)
+{
+	(void)head; (void)val; (void)data;
+	return 0;
+}
+static struct kset **devices_kset_var;
+static void *cpufreq_suspend_ptr, *deferred_probe_work_ptr;
+static void *probe_waitqueue_ptr, *probe_count_ptr;
+static void *async_full_ptr, *kmsg_dump_ptr;
 struct kprobe { const char *symbol_name; void *addr; };
 static unsigned long lookup_addr;
 static unsigned long (*lookup_ptr)(const char *name);
@@ -80,6 +101,20 @@ static void unregister_kprobe(struct kprobe *probe)
 
 void kexec_compat_unload(void);
 
+#define QUEST_SDAM_STAGE_LOADED 0x10
+#define QUEST_UMH_DISABLED 1
+static unsigned int device_shutdown_calls;
+static unsigned int snapshot_calls;
+static void quest_device_shutdown_traced(void) { device_shutdown_calls++; }
+static void quest_kmsg_snapshot(const char *tag) { (void)tag; snapshot_calls++; }
+static void quest_trace(const char *format, ...) { (void)format; }
+static unsigned int sdam_stage_calls;
+static void quest_sdam_stage(unsigned int stage)
+{
+	assert(stage == QUEST_SDAM_STAGE_LOADED);
+	sdam_stage_calls++;
+}
+
 /* ACTUAL_FUNCTIONS */
 
 static void clean(void)
@@ -119,6 +154,7 @@ int main(void)
 	lookup_addr = 0;
 
 	assert(kexec_compat_load() == 0);
+	assert(sdam_stage_calls == 1); /* breadcrumb armed only after full success */
 	assert(quest_transition_mutex() == &transition_mutex);
 	assert(quest_lookup_name("machine_shutdown") == (unsigned long)stock_shutdown);
 	quest_kernel_restart_prepare(NULL);

@@ -56,6 +56,8 @@ struct options {
 	const char *report_path;	/* `cat /dev/quest_el1` output */
 	const char *disable[MAX_DISABLE];
 	size_t nr_disable;
+	const char *delprop[MAX_DISABLE];
+	size_t nr_delprop;
 	struct region nomap[MAX_REGIONS];
 	size_t nr_nomap;
 };
@@ -102,6 +104,7 @@ static void usage(FILE *stream)
 	      "      [--initrd FILE --initrd-addr ADDR] [--bootargs TEXT]\n"
 	      "  quest-el1 load [same planning options]   Load only; never executes\n"
 	      "      [--report FILE] [--nomap START:SIZE ...] [--disable /dt/path ...]\n"
+	      "      [--delprop /dt/path:prop ...]\n"
 	      "      [--iomem FILE]   (adds every top-level 'System RAM' range as --ram)\n"
 	      "  quest-el1 dump-dt OUTPUT.dtb [--root DIR] [--boot-fdt FILE]\n"
 	      "      Rebuild the *runtime* tree (/proc/device-tree) as a DTB; copies the\n"
@@ -785,6 +788,41 @@ static int add_nomap_nodes(void *fdt, const struct region *regions, size_t count
 	return 0;
 }
 
+static int delete_props(void *fdt, const char *const *specs, size_t count)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		char path[256];
+		const char *colon = strrchr(specs[i], ':');
+		size_t len;
+		int node, ret;
+
+		if (specs[i][0] != '/' || !colon || colon == specs[i] || !colon[1]) {
+			fprintf(stderr, "--delprop %s: expected /dt/path:property\n", specs[i]);
+			return -EINVAL;
+		}
+		len = (size_t)(colon - specs[i]);
+		if (len >= sizeof(path))
+			return -ENAMETOOLONG;
+		memcpy(path, specs[i], len);
+		path[len] = 0;
+		node = fdt_path_offset(fdt, path);
+		if (node < 0) {
+			fprintf(stderr, "--delprop %s: node not found\n", specs[i]);
+			return -ENOENT;
+		}
+		ret = fdt_delprop(fdt, node, colon + 1);
+		if (ret == -FDT_ERR_NOTFOUND) {
+			fprintf(stderr, "--delprop %s: property not found\n", specs[i]);
+			return -ENOENT;
+		}
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int disable_nodes(void *fdt, const char *const *paths, size_t count)
 {
 	size_t i;
@@ -870,6 +908,9 @@ static int rewrite_dtb(const struct options *opt, const void *source,
 	if (ret < 0)
 		goto fail;
 	ret = disable_nodes(working, opt->disable, opt->nr_disable);
+	if (ret < 0)
+		goto fail;
+	ret = delete_props(working, opt->delprop, opt->nr_delprop);
 	if (ret < 0)
 		goto fail;
 	chosen = fdt_path_offset(working, "/chosen");
@@ -1229,7 +1270,8 @@ static int parse_options(int argc, char **argv, int start,
 		    !strcmp(arg, "--dtb-addr") || !strcmp(arg, "--initrd-addr") ||
 		    !strcmp(arg, "--ram") || !strcmp(arg, "--reserve") ||
 		    !strcmp(arg, "--report") || !strcmp(arg, "--nomap") ||
-		    !strcmp(arg, "--disable") || !strcmp(arg, "--iomem")) {
+		    !strcmp(arg, "--disable") || !strcmp(arg, "--delprop") ||
+		    !strcmp(arg, "--iomem")) {
 			if (++i == argc)
 				return -EINVAL;
 			value = argv[i];
@@ -1273,6 +1315,10 @@ static int parse_options(int argc, char **argv, int start,
 			if (opt->nr_disable == MAX_DISABLE || value[0] != '/')
 				return -EINVAL;
 			opt->disable[opt->nr_disable++] = value;
+		} else if (!strcmp(arg, "--delprop")) {
+			if (opt->nr_delprop == MAX_DISABLE || value[0] != '/')
+				return -EINVAL;
+			opt->delprop[opt->nr_delprop++] = value;
 		} else if (!strcmp(arg, "--iomem")) {
 			int iomem_ret = load_iomem(value, opt);
 			if (iomem_ret) {

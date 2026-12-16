@@ -8,8 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define pr_info(...) ((void)0)
+
 struct mutex { bool locked; };
-struct kimage { int unused; };
+struct kimage { unsigned long start; };
+
+#define QUEST_SDAM_STAGE_KEXEC 0x21
 static struct mutex transition_mutex, kexec_mutex;
 static struct kimage image, *kexec_image;
 static bool kexec_in_progress, frozen, probes_blocked, irreversible;
@@ -144,6 +148,28 @@ static void quest_migrate_to_reboot_cpu(void) { note("migrate"); }
 static void cpu_hotplug_enable(void) { note("hotplug_enable"); }
 static void quest_machine_shutdown(void) { note("machine_shutdown"); }
 
+static void quest_trace(const char *format, ...) { (void)format; }
+static void quest_trace_open(void) { }
+
+static unsigned int quest_rproc_stopped_count(void)
+{
+	assert(frozen && rprocs_down);
+	return 2;
+}
+
+static void quest_kmsg_snapshot(const char *tag)
+{
+	assert(irreversible);
+	note(!strcmp(tag, "pre-machine-shutdown") ? "snapshot_before_shutdown"
+						      : "snapshot_before_jump");
+}
+
+static void quest_sdam_stage(unsigned int stage)
+{
+	assert(irreversible && stage == QUEST_SDAM_STAGE_KEXEC);
+	note("sdam_breadcrumb");
+}
+
 static void machine_kexec(struct kimage *loaded)
 {
 	assert(irreversible && loaded == &image);
@@ -196,7 +222,8 @@ static void expect_terminal(int expected, const char *trace)
 }
 
 #define PREFIX "transition_lock freeze image_lock arch rproc_stop block memory prepare "
-#define TRANSFER PREFIX "rproc_commit restart_prepare shutdown_check pci migrate hotplug_enable machine_shutdown transfer "
+#define TRANSFER PREFIX "rproc_commit restart_prepare shutdown_check pci migrate hotplug_enable "	\
+	"snapshot_before_shutdown machine_shutdown snapshot_before_jump sdam_breadcrumb transfer "
 
 int main(void)
 {
