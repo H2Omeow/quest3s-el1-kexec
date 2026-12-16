@@ -1,11 +1,22 @@
-# 目标内核：构建、特性与产物
+# 目标内核
 
-目标内核在另一个仓库：[H2Omeow/oculus-linux-kernel](https://github.com/H2Omeow/oculus-linux-kernel)，
-分支 va48-quest3s（target 构建用 handoff/240-H2O）。它和本仓库的加载器独立构建：
+目标内核在另一个仓库：
+[H2Omeow/oculus-linux-kernel](https://github.com/H2Omeow/oculus-linux-kernel)。
+它和本仓库的加载器分开构建，两边的 `.ko` 不能混用：
 
-- 加载器模块必须按**设备当前运行的原厂 5.10.240 内核**的 ABI 编译；
-- 目标内核是 5.10.240-va48-H2O（设备 5.10.240 配置 + VA48/NTSync/BakaSU/Droidspaces fragment），自带自己的模块集合；
-- 两者的 `.ko` 不能混用。
+- 加载器模块按**设备当前运行的原厂内核**的 ABI 编译，加载进原厂内核。
+- 目标内核是 `5.10.240-va48-H2O`，带自己的一整套模块。
+
+## 分支
+
+| 分支 | 内容 | 用在哪 |
+| --- | --- | --- |
+| `handoff/240-H2O` | 基于公开的 5.10.240 原厂源码，加上 48 位用户地址空间、NTSync、内核态 root、容器所需的配置、`quest_handoff` 驱动、RPMh 的暖交接清理 | CI 构建的基线，最小 initramfs 路线用它就够 |
+| `handoff/r73` | 在上面那个分支之上，给时钟、电源、互连、SMMU、存储、USB、显示、GPU、安全世界相关的驱动加了“接手”模式 | 启动安卓。说明见该分支的 `tools/quest3s/R73_HANDOFF.md` |
+| `va48-quest3s` | 48 位地址空间的工作分支 | 目标构建不用它 |
+
+为什么需要 `handoff/r73`：热切换不经过引导程序。目标内核启动时硬件停在原厂内核留下的
+状态上，很多还在工作。按冷启动的假设去初始化，轻则驱动 probe 失败，重则整机硬挂。
 
 ---
 
@@ -48,16 +59,29 @@ merge_config.sh -m  ←  tools/quest3s/handoff-target.fragment
 | 版本串 | LOCALVERSION="-va48-H2O"；BakaSU 35259 |
 | 体积 | `LTO_CLANG_THIN`（关 FULL）、关 `DEBUG_INFO`/`BTF`/`PGO` |
 
-## 3. 首启辅助驱动 `quest_handoff`
+## 3. `quest_handoff` 驱动
 
-`drivers/misc/quest_handoff.c`，配置项 `CONFIG_QUEST_HANDOFF`。它在 `early_initcall` 阶段：
+`drivers/misc/quest_handoff.c`，配置项 `CONFIG_QUEST_HANDOFF`，内建。它在
+`early_initcall` 阶段做两件事。
 
-- 打印一行自检：`CurrentEL`、`sctlr_el1`（MMU 是否已开）、`tcr_el1` 的 `t0sz/t1sz`、
-  `VA_BITS`、`PAGE_SHIFT`、`PGTABLE_LEVELS`、`MIDR`；
-- 注册一个 **deadman 定时器**（`/sys/module/quest_handoff/parameters/deadman`，秒，0 关闭）：
-  到时先打印失败点，再 `emergency_restart()` 走暖复位，让卡死的启动也能在 ramoops 里留下日志。
+**打印一行自检**：当前异常级别、`sctlr_el1`（MMU 是否已开）、`tcr_el1` 的
+`t0sz`/`t1sz`、`VA_BITS`、页大小、页表级数、`MIDR`。拿到目标内核的日志时，这一行能
+立刻确认跑的是不是预期的那个内核。
 
-有它，即使目标内核在很早的阶段挂了，重启后仍能从 pstore 看到死在哪里。
+**deadman 倒计时**：由启动参数 `quest_handoff.deadman=<秒>` 设定，到点打印一行然后
+`emergency_restart()`。它从很早的阶段就开始计时，覆盖整个驱动初始化过程。运行期间
+可以改：
+
+```sh
+echo 600 > /sys/module/quest_handoff/parameters/deadman   # 续期
+echo 0   > /sys/module/quest_handoff/parameters/deadman   # 取消
+echo 3   > /sys/module/quest_handoff/parameters/deadman   # 3 秒后回原厂系统
+```
+
+它的意义是兜底：目标内核不管卡在哪，设备最后都会自己重启回原厂系统，不用去按电源键。
+
+早期的文档说卡死的启动“能在 ramoops 里留下日志”。这在这台设备上不成立，ramoops 的内容
+过不了重启。要知道死在哪，用 SDAM 和 USB 串口，见 README 第 3 节。
 
 ## 4. 构建
 
@@ -96,7 +120,7 @@ python3 scripts/prepare-image.py out/vmlinux Image.el1
 `prepare-image.py` 只在严格核对 ELF alloc 段后，排除 `_end` 之后确认不属于运行镜像的顶层
 unwind 元数据（`.eh_frame`），不改写 `Image` 或 `vmlinux`。
 
-## 5. 产物一览（参考构建）
+## 5. 产物（`handoff/240-H2O` 的参考构建）
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
@@ -104,15 +128,26 @@ unwind 元数据（`.eh_frame`），不改写 `Image` 或 `vmlinux`。
 | Image.el1 | 34,804,224 B | run 41292654740 产物，SHA256 ff317fb1a97fb5b163f014e24fb32d0f423a795a5d7eba1cf543a34d0a4aec28 |
 | `vmlinux` | ~48 MB | 符号来源 |
 | `Module.symvers` | ~1 MB | 目标内核导出符号 |
-| 模块 | 265 个 | 目标内核自带；与设备实际加载的 268 个 vendor 模块不是同一集合 |
+| 模块 | 265 个 | 目标内核自带；与设备实际加载的 267 个 vendor 模块不是同一集合 |
 
-## 6. 与设备模块的关系
+## 6. 模块
 
-设备加载 268 个 vendor 模块，公开源码可构建的更少。目标把 QCOM_RPMH/QCOM_COMMAND_DB 内建，provider 仍为模块。目标内核启动时不应加载原厂 vendor 模块
-（CRC/struct module/页表假设不兼容）。handoff/240-H2O 在 kernel/module.c 绕过了 CRC、vermagic、
-签名和 CFI 检查，并设 CONFIG_CFI_PERMISSIVE=y；这只能避免“加载时被拒绝”，不能修复 ABI。
-首选与目标同一次构建的 modules/，不要用原厂 .ko。首启 initramfs 完全静态，不加载任何模块，
-用于先证明内核能跑到用户态。
+设备上的原厂系统加载了 267 个 vendor 模块，其中一部分从公开源码编不出来。
+
+`handoff/240-H2O` 在 `kernel/module.c` 里绕过了 CRC、vermagic、签名和 CFI 检查，并打开
+`CONFIG_CFI_PERMISSIVE`。这只是让模块不会在加载时被拒绝，**修不了 ABI**：目标内核是
+四级页表，`struct module` 等结构和原厂的不一样，原厂的 `.ko` 加载进去是未定义行为。
+所以规则很简单：目标内核只加载和它同一次构建出来的模块。
+
+两条路线对模块的用法不同：
+
+- **最小 initramfs**：完全静态，不加载任何模块。只用来证明内核能跑到用户态。
+- **启动安卓**：initrd 里原厂的模块全部换成和目标内核一起编的那套，由观察者 init 按
+  顺序预载。有几个模块在交接后的状态下会卡死或硬挂，实验里是直接从加载清单和依赖表
+  里去掉（`sched-walt`、`sensorlock`、`qcedev-mod`、`msm_video`）。注意安卓的 init 会按
+  `modules.dep` 把没加载的模块补上，所以只改 `modules.load` 不够，依赖表里也要删。
+
+目标内核把 `QCOM_RPMH` 和 `QCOM_COMMAND_DB` 内建，时钟、电源、互连的提供者仍然是模块。
 
 ## 7. 检查清单（上机前）
 

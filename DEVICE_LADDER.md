@@ -1,119 +1,130 @@
-# 设备验证阶梯
+# 验证阶梯
 
-目标：用尽量少的头显会话拿到决定性信息，并把不可逆的 `exec` 推迟到所有可逆步骤都通过之后。每一级只在上一级结果完全符合预期时才进入；任何一级失败，都先把输出带回主机分析，不要在设备上反复试。
+这份文档回答一个问题：**每一级到底证明了什么，什么时候不该往下走。** 具体命令在
+[docs/BRINGUP.md](docs/BRINGUP.md)。
 
-> **当前验证进度**：第 0–2 级已验证；第 3/4 级共用同一 BTI 入口，旧固件上会触发 BTI 异常。修复 commit 823f76c6 后尚未真机复测，因此不能说第 0–4 级全部通过；此前“Stage 1–4 全部成功”的声明没有可复核 pstore 证据，Android 用户态也未被证明。后续适配新固件或新目标内核时，请继续按此阶梯逐级验证。
+原则有两条。用尽量少的上机次数拿到决定性的信息；把不可逆的那一步推迟到所有可逆的步骤
+都通过之后。任何一级失败，都先把输出带回电脑上分析，不要在设备上反复试。
 
-所有命令都以 root 在头显上运行。`quest-el1` 指 CI 产物 `quest-el1-aarch64`（静态链接，不依赖设备 libc），一键分阶段脚本见 [`scripts/bringup.sh`](scripts/bringup.sh) 与 [docs/BRINGUP.md](docs/BRINGUP.md)。
+## 目前走到了哪一级（2026-12-16）
 
-## 第 0 级：主机（无需设备）
-
-CI 已覆盖：
-
-- **真机 ABI 模块构建（`Device-ABI module build`）**：基于 `device/stock-5.10.240-g9cb2f620a9a8.config`、`device/stock-5.10.240-g9cb2f620a9a8.symvers` 与 clang `r450784e` 生成可加载 `.ko` 并通过 `check-module-abi.py` 全量 CRC 校验；
-- **公开源码候选检查（`Stock-tree module build`）**：对 stock `729ec6c` + `vendor/oculus_anorak_defconfig`（VA39、三级页表、CFI、Full LTO、SCS、MODVERSIONS）零警告编译和 LTO 链接；
-- planner 及 dump-dt、report 解析、动态保留区固定、no-map 合并的主机测试；
-- 实际生产函数注入的 EXEC 控制流、平台回滚、兼容绑定 harness；
-- ARM64 静态 CLI 与首启 `initramfs.cpio.gz` 构建。
-
-> 注：对于 `5.10.240-g9cb2f620a9a8` 固件，仓库已内置完整的 `.config` 与 `Module.symvers`；若设备升级到其他固件版本，进入第 1 级前需先用 `scripts/stock-symvers.py` 从对应 `boot.img` 提取符号表并重新编译模块。
-
-## 第 1 级：只读采集（一次会话，零风险）
-
-模块加载本身不改变任何设备状态；`read()` 报告和 `dump-dt` 只读（对应 `bringup.sh stage1`）。
-
-```sh
-insmod quest_el1_kexec.ko
-cat /dev/quest_el1 > /data/local/tmp/q3s-report.txt
-quest-el1 dump-dt /data/local/tmp/q3s-live.dtb
-cat /proc/iomem > /data/local/tmp/q3s-iomem.txt
-cat /proc/cmdline > /data/local/tmp/q3s-cmdline.txt
-zcat /proc/config.gz > /data/local/tmp/q3s-config.txt
-dmesg > /data/local/tmp/q3s-dmesg.txt
-```
-
-报告的每一行都有固定格式，最后一行必须是 `end`（缺失表示截断）。需要确认：
-
-| 报告行 | 期望 | 不符合时 |
+| 级 | 内容 | 状态 |
 | --- | --- | --- |
-| `current_el` / `arch_check` | EL1，`arch_check 0` | 设备不是 EL1 启动，项目不适用 |
-| `watchdog ...` | 每个可用 watchdog 节点都有已绑定的 `msm_watchdog` 或 `gh-watchdog` | 预检会 fail closed；需要新增该驱动支持 |
-| `gh-watchdog status` | 出现该行（SMC 可用），`enabled=1` | 若 SMC 报错，gh 路径无法验证禁用 |
-| `driver qseecom/smcinvoke/shared_memory_bridge` | 记录 `bound=` | 已绑定时 EXEC 默认拒绝，见下文 `allow_tee` |
-| `rproc ...` | 列出 adsp/cdsp/spss 名称、状态、父驱动 | 决定 `stop_remoteprocs=` 取值 |
-| `rmem ...` | 包含 `ramoops_region` 等动态保留区的实际地址 | `rmem_unavailable` 时 planner 无法固定动态保留区 |
-| `secure ...` / `secure_summary` | HLOS 已移交给安全 VM 的页（`page->private == 0xEEEEEEEE`），合并为区间 | `overflow` 时 planner 拒绝使用该报告 |
-| `dmabuf_summary` / `dmabuf_shared` | 共享给其他 VM 的 mem-buf 缓冲 | 非零时目标内核接管前这些缓冲仍被其他 VM 使用 |
+| 0 | 主机端构建与测试 | 通过，CI 持续在跑 |
+| 1 | 只读采集 | 真机通过 |
+| 2 | 可逆演练 | 2026-11-01 修复首跳缺陷之后没有单独留下记录 |
+| 3 | 规划、装载 | 真机通过 |
+| 4 | 切换到最小 initramfs | 没有成功记录。这一级原本依赖 pstore 取证，而 pstore 不可用 |
+| 5 | 切换并启动安卓 | 真机通过（用 `lab/r73` 的配方） |
 
-之后的地址计划只用这些真实数据，不用静态 DTS 推算。
+第 5 级通过说明第 4 级要验证的东西（跳转、目标内核启动）是成立的，但“最小 initramfs
+加默认参数”这条具体路径没有被单独验证过。以后适配新固件或新的目标内核，仍然建议从
+第 1 级按顺序走。
 
-## 第 2 级：可逆演练（每项可单独执行）
+## 第 0 级：主机
 
-```sh
-quest-el1 rehearse --steps watchdog
-quest-el1 rehearse --steps cpus
-quest-el1 rehearse --steps mmu
-```
+不需要设备。CI 覆盖：
 
-- `watchdog`：按 EXEC 相同的绑定和检查停用 watchdog（msm：pet suspend + app disable + 读回 `WDT0_EN==0`；gh：pet suspend + hypervisor CONTROL=2 + STATUS 读回），随后立即恢复。不调用 secure watchdog deactivate（该操作不可逆）。
-- `cpus`：下线全部次级 CPU，确认只剩一个在线且没有卡在内核里的 CPU，然后全部重新上线。
-- `mmu`：在 `stop_machine` 中安装 identity map，通过**真实的** relocate blob 关闭 MMU、复制一个测试页，再经返回桩恢复 MMU 和页表，最后核对 cookie、SCTLR 及页内容。
+- **设备 ABI 构建**：用设备的配置、符号表和同代编译器编出可加载的模块，逐个符号核对
+  CRC 和 vermagic。
+- **公开源码树检查**：在公开的原厂源码上做零告警的编译和链接。
+- **工具测试**：规划器、设备树生成、报告解析、动态保留区钉住、`no-map` 合并、
+  `--disable` 和 `--delprop`。
+- **生产代码的主机测试**：把模块里真正的函数编进主机程序，注入桩，覆盖切换的控制流、
+  平台回滚、符号绑定、内存冲突检查、SDAM 记录。
 
-这些步骤在 watchdog 仍启用时运行，若 MMU-off 往返卡死，watchdog 会 bite 重启设备，属于可恢复的失败。每步都会把结果写入下一次报告的 `rehearse` 行。
+**证明了什么**：代码能编、接口没变、控制流的每个分支按设计走。
+**证明不了什么**：任何和真实硬件、真实固件有关的事。
 
-`rproc` 演练会关闭并重启远程处理器（ADSP 关闭期间音频/传感器中断），只在决定使用 `stop_remoteprocs=` 时运行：
+设备升级了固件，就要用 `scripts/stock-symvers.py` 从新的启动镜像提取符号表，重新编模块，
+再进第 1 级。
 
-```sh
-echo pas > /sys/module/quest_el1_kexec/parameters/stop_remoteprocs
-quest-el1 rehearse --steps rproc
-```
+## 第 1 级：只读采集
 
-## 第 3 级：生成真实计划并演练完整复制
+加载模块，读报告，生成运行时设备树。不改变设备状态。
 
-在主机或设备上用第 1 级数据生成计划（对应 `bringup.sh stage2` 与 `stage3`）。`--report` 会把 DTB 中 `size`-only 的动态保留区固定到当前内核的实际地址（包括 `ramoops_region`，使目标内核和 warm reset 后都能从同一地址取回 pstore 日志），并把 secure 区间加成 `no-map` 节点：
+**通过标准**：报告以 `end` 结尾；`current_el 1`、`arch_check 0`；每个可用的看门狗节点
+都有绑定的驱动；`rmem` 行里有动态保留区的实际地址；`secure_summary` 没有 `overflow`。
 
-```sh
-quest-el1 plan \
-  --image Image.el1 --dtb q3s-live.dtb \
-  --report q3s-report.txt --iomem q3s-iomem.txt \
-  --kernel-base "$KERNEL_PHYS" --dtb-addr "$DTB_PHYS" \
-  --initrd initramfs.cpio.gz --initrd-addr "$INITRD_PHYS" \
-  --disable /soc/qseecom@c1700000 \
-  --bootargs '... nokaslr ramoops.mem_address=... '
-```
+**证明了什么**：模块的 ABI 和设备对得上（能加载、能解析到所有需要的符号）；设备确实在
+EL1、页表格式是预期的那种；看门狗是模块认识的类型。
 
-在 `5.10.240-g9cb2f620a9a8` 真机上已验证通过的默认物理地址为：`KERNEL_PHYS=0xa8000000`、`INITRD_PHYS=0xaca00000`、`DTB_PHYS=0xacc00000`。
+**不该往下走的情况**：
 
-`plan` 会在改写后的 DTB 上重新检查全部内存冲突，即检查的就是目标内核实际收到的 DTB。确认无误后：
+| 现象 | 含义 |
+| --- | --- |
+| `arch_check` 非 0 | 设备不是这个项目假设的启动方式 |
+| 有看门狗节点没有绑定驱动 | 切换时没法确认它关了，预检会拒绝 |
+| `rmem_unavailable` | 没法把动态保留区钉到实际地址，目标内核可能把别人在用的内存当空闲 |
+| `secure_summary` 有 `overflow` | 被安全世界拿走的页没列全，同上 |
 
-```sh
-quest-el1 load [与 plan 相同的参数]
-quest-el1 rehearse --steps copy
-```
+之后所有的地址规划都只用这一级拿到的真实数据，不用静态设备树推算。
 
-`copy` 把已暂存映像的每一页通过真实 relocate blob 在 MMU 关闭状态下复制到临时页，逐页核对并报告耗时。它验证的正是 EXEC 最后一步要执行的代码和描述符链，只是目的地址换成了临时页。
+## 第 2 级：可逆演练
 
-## 第 4 级：EXEC 到最小目标
+`rehearse` 的每一项都在返回前恢复原状。
 
-第一次 EXEC 使用最小 initramfs 目标：低地址内存、目标 DTB 中禁用 qseecom、`nokaslr`、固定 ramoops（对应 `bringup.sh stage4`）。
-
-```sh
-quest-el1 exec --yes
-```
-
-结果判定与诊断：
-
-- **切换成功的判定标准（修复后尚未真机复现）**：首启 `/init` 应向 pmsg 写入 `quest-handoff: init reached userspace` 及内核版本信息后主动触发重启；原厂系统重启后可在 `/sys/fs/pstore/pmsg-ramoops-0` 与 `console-ramoops-0` 读取完整日志。取得该日志前不得宣称 Stage 4 成功。
-- **立即重启且无目标 pstore**：查看下一次启动的 PMIC 上电原因与 pstore。
-- **黑屏无重启**：说明 watchdog 已被停用而目标未走到 reboot；检查目标内核早期 console/ramoops 初始化。
-
-完整 Android 需要目标内核侧的接管补丁（QMP/AOP 通道、GIC 残留中断清理、SPMI 残留中断、显示 splash 区等），这些不在本模块范围内。
-
-## 模块参数
-
-| 参数 | 默认 | 说明 |
+| 项 | 验证的是 | 通过标准 |
 | --- | --- | --- |
-| `allow_tee` | `0` | 为 `1` 时，已绑定的 TEE 驱动只告警不拒绝；目标 DTB 应禁用 qseecom 节点，并先停止 TEE 客户端 |
-| `stop_remoteprocs` | 空 | `pas`：停止父驱动为 `qcom_q6v5_pas` 的运行中 rproc；也可写逗号分隔的 rproc 名称。EXEC 失败回滚时会重启 |
-| `freeze_attempts` | `5` | `freeze_processes()` 因唤醒事件返回 `-EBUSY` 时的尝试次数（1–20，间隔 200 ms） |
-| `lookup_addr` | `0` | kprobe 不可用时手工提供 `kallsyms_lookup_name` 地址 |
+| `watchdog` | 切换时用的那套停看门狗的办法在这台设备上有效 | 读回寄存器（或 hypervisor 状态）确认已停，然后恢复 |
+| `cpus` | 从核能全部下线、能再上线 | 下线后只剩一个在线，没有卡在内核里的 CPU |
+| `mmu` | 关 MMU、执行重定位代码、再回来这条往返路径 | cookie、SCTLR、测试页内容都对 |
+| `rproc` | `stop_remoteprocs` 指定的远程处理器能停、能重启 | 状态变化符合预期 |
+
+**证明了什么**：切换路径上风险最高的几段代码，在这台设备上、在能回来的条件下是对的。
+
+**证明不了什么**：`watchdog` 演练不包含安全看门狗的停用，那一步没有对应的恢复操作，
+只在真正切换时执行。
+
+演练期间看门狗是开着的。往返卡死时看门狗会让设备重启，属于能恢复的失败。
+
+## 第 3 级：规划、装载、演练整段复制
+
+用第 1 级的报告和实时的 `/proc/iomem` 做 `plan`，通过后 `load`，再 `rehearse --steps copy`。
+
+`plan` 做的事：把目标设备树里只写了大小的动态保留区钉到当前内核实际选的地址；把安全
+世界拿走的页加成 `no-map` 节点；然后**在改写后的设备树上**重新检查所有冲突。也就是说，
+它检查的就是目标内核实际会收到的那份设备树。
+
+**通过标准**：`plan` 无冲突；`load` 后 `status` 是 `loaded=1`；`copy` 逐页核对通过。
+
+**证明了什么**：镜像、设备树、initrd 的落点不和任何保留区、固件内存、安全内存重叠；
+搬运用的描述符链是对的。
+
+**不该往下走的情况**：`plan` 报任何冲突；`copy` 失败。前者改地址，后者是代码问题。
+
+## 第 4 级：切换到最小 initramfs
+
+第一次切换用最简单的目标：静态 initramfs，不加载模块，目标设备树里关掉 qseecom。
+
+**通过标准**：模块的 SDAM 面包屑阶段码是 `0x21`，并且有来自目标内核的证据。后者在最小
+initramfs 下很难拿到：没有串口，pstore 取不回东西。所以这一级实际能确认的只有“跳转
+发生了”。
+
+**怎么读结果**：
+
+| 现象 | 结论 |
+| --- | --- |
+| 阶段码 `0x21`，设备在预期的时间后回到原厂系统 | 跳转发生了；首启 init 大概率跑到并执行了重启，但没有直接证据 |
+| 阶段码 `0x21`，设备立刻回到原厂系统 | 跳过去了，目标内核在很早的阶段复位 |
+| 阶段码 `0x10` | 没跳出去，停在原厂一侧的收尾里 |
+| 设备黑屏不重启 | 看门狗已经关了而目标没有走到重启。长按电源键 |
+
+## 第 5 级：切换并启动安卓
+
+目标换成安卓的 initrd 和一个会把日志送出来的观察者 init。这一级需要目标内核一侧的大量
+接手改动（内核仓库 `handoff/r73` 分支）和一套切换前的准备动作（见 BRINGUP 第二部分）。
+
+**通过标准**，从弱到强：
+
+1. 电脑上出现目标内核建的 USB 串口，有内核日志流出来。
+2. 观察者预载完模块，把控制权交给安卓的 `/init`。
+3. 安卓完成第一、二阶段，挂上加密的数据分区。
+4. `sys.boot_completed` 置位，系统界面出来。
+
+**证明了什么**：到第 1 条为止，证明目标内核确实在运行，并且 USB、SMMU、时钟、电源这
+条最小链路接手成功。到第 4 条，证明存储加密、安全世界、显示、GPU 都工作到了安卓需要
+的程度。
+
+**证明不了什么**：稳定性。能启动一次和每次都能启动是两回事；能启动和长时间运行不出错
+也是两回事。已知的问题列在 [lab/r73/README.md](lab/r73/README.md)。
