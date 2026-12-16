@@ -152,6 +152,7 @@ quest-el1 plan|load --image IMG --dtb DTB --kernel-base ADDR --dtb-addr ADDR
     (--ram S:Z ... | --iomem /proc/iomem) [--reserve S:Z ...]
     [--initrd FILE --initrd-addr ADDR] [--bootargs TEXT]
     [--report FILE] [--nomap S:Z ...] [--disable /dt/path ...]
+    [--delprop /dt/path:prop ...]
 quest-el1 dump-dt OUT.dtb [--root DIR] [--boot-fdt FILE]
 quest-el1 report [--device PATH]
 quest-el1 rehearse [--steps watchdog,rproc,cpus,mmu,copy|all] [--device PATH]
@@ -168,6 +169,8 @@ quest-el1 status | unload | exec --yes [--device PATH]
 - `--iomem` 把顶层 `System RAM` 区间当作 `--ram`，省得手抄。
 - `--disable` 用于在目标 DTB 里关掉节点，典型值是 `/soc/qseecom@c1700000`：TEE 驱动在
   目标内核里没有可靠的重新握手协议，关掉比半死不活好。
+- `--delprop` 从目标 DTB 里删掉一个属性，写成 `/节点路径:属性名`。节点或属性不存在
+  会直接报错，不会悄悄跳过。
 - ARM64 启动协议的 1 GiB 对齐 / 32 GiB 窗口、2 MiB 镜像基址、DTB 2 MiB 映射块、
    以及 Image 头的 `text_offset`/`image_size`/flags 约束都会在规划阶段检查。
 
@@ -181,6 +184,15 @@ quest-el1 status | unload | exec --yes [--device PATH]
 | `stop_remoteprocs` | `""` | `pas` 表示停掉所有父驱动为 `qcom_q6v5_pas` 的 rproc；也可写逗号分隔的名字 |
 | `freeze_attempts` | `5` | 冻结进程遇 `-EBUSY` 重试次数（每次间隔 200 ms），上限 20 |
 | `lookup_addr` | `0` | kprobe 不可用时，手填 `kallsyms_lookup_name` 地址 |
+| `sdam_node` | `""` | 一个 `qcom,spmi-sdam` 节点的 DT 路径；填了才启用 SDAM 面包屑 |
+| `sdam_offset` | `0` | 面包屑在 SDAM 里的偏移，必须 ≥ `0x45`（前面是寄存器，其中几个只读） |
+
+**SDAM 面包屑**：PMIC 的 SDAM 是常供电的小块内存，冷复位（PSCI `SYSTEM_RESET`）后
+内容还在，DDR 里的 ramoops 做不到这一点。模块加载成功时写阶段码 `0x10`，在最终
+跳转前写 `0x21`。每条记录 8 字节：`Q3K1`、阶段码、开机秒数；写完会读回，并在内核日志里
+打印是否一致。设备回到原厂系统
+后读这 8 字节，就能确认上一次到底有没有跳出去。目标内核里的 init 也可以用同一块区域
+继续写自己的阶段码。
 
 `rehearse --steps rproc` 也读 `stop_remoteprocs`，演练后自动重启这些远程处理器。
 
@@ -290,6 +302,8 @@ scripts/check-module-abi.py --symvers device/Module.symvers \
 - [VALIDATION.md](VALIDATION.md)：真机热切换验证、主机端验证与其边界
 - [TEE_HANDOFF.md](TEE_HANDOFF.md)：TEE 现状与未实现部分
 - [PROVENANCE.md](PROVENANCE.md)：来源与移植边界
+- [lab/r73/README.md](lab/r73/README.md)：R73 实验目录——切换之后把目标内核和安卓带起来
+  用到的脚本、观察者 init、辅助模块，以及目前的进展和已知问题
 
 ## 10. 贡献者
 
